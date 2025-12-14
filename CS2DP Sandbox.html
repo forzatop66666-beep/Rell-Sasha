@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Contraption Canvas: 2D Physics Sandbox v14.0 (Магнит и Антигравитация)</title>
+<style>
+/* Стили для минималистичного, "инженерного" вида */
+html,body{margin:0;padding:0;background:#0e111a;font-family:'Consolas', monospace;user-select:none;color:#fff}
+/* Ширина 990 кратна 30 */
+canvas{
+    display:block;
+    margin:20px auto;
+    border:3px solid #00ffff;
+    background:#1a2333;
+    box-shadow:0 0 20px rgba(0,255,255,0.5);
+    cursor: default; /* Только системный курсор */
+}
+
+#ui{text-align:center;color:#00ffff;padding:10px;font-size:15px; /* Уменьшен размер шрифта */ }
+.controls{color:#fff;font-size:13px; /* Уменьшен размер шрифта */ margin-top:10px;line-height: 1.5}
+.status{font-weight:bold;color:#00ffff}
+.edit-status{color:#ffcc00;}
+/* Стили для инвертирования в статусе */
+.highlight-on { background-color: #00ff00; color: #000; padding: 2px 4px; border-radius: 3px; }
+.highlight-off { background-color: #ff0000; color: #fff; padding: 2px 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<canvas id="sandbox" width="990" height="600"></canvas>
+<div id="ui">
+    <span class="status" id="mode-status">РЕЖИМ КОНСТРУКТОРА (ПАУЗА)</span> 
+    <span class="edit-status" id="edit-status"></span>
+    <div class="controls">
+        **Текущий блок:** <span id="current-block-type">Дерево</span><br>
+        **Q:** Меню блоков • **1-8/9/0 (ТОЛЬКО В МЕНЮ):** Выбрать блок • **Esc:** Сброс карты<br>
+        **Пробел:** Симуляция • **ЛКМ (зажать):** Динамический блок • **ПКМ (зажать):** Статическая платформа<br>
+        **R:** Режим редактирования (Отвертка) • **Backspace/Delete:** Удалить блок
+    </div>
+</div>
+
+<script>
+window.onload = function() {
+
+const canvas = document.getElementById('sandbox');
+const ctx = canvas.getContext('2d');
+const uiStatus = document.getElementById('mode-status');
+const uiEditStatus = document.getElementById('edit-status');
+const uiBlockType = document.getElementById('current-block-type');
+
+// ===== КОНСТАНТЫ СИМУЛЯЦИИ =====
+const BLOCK_SIZE = 30;
+const GRAVITY = 0.98;
+const FORCE_MAGNITUDE = 0.3; // Базовая сила для магнита/антиграва
+
+// ===== КОНФИГУРАЦИЯ БЛОКОВ (8 ОСНОВНЫХ + 2 НОВЫХ) =====
+const BLOCK_CONFIGS = {
+    'wood': { name: 'Дерево', color: '#8B4513', friction: 0.8, bounciness: 0.5, mass: 1, type: 'normal', info: 'Сбалансированный блок.' },
+    'steel': { name: 'Сталь', color: '#778899', friction: 0.95, bounciness: 0.2, mass: 3, type: 'normal', info: 'Тяжелый и инертный.' },
+    'rubber': { name: 'Резина', color: '#00cc33', friction: 0.6, bounciness: 0.9, mass: 1, type: 'normal', info: 'Прыгучий, с низким трением.' },
+    'glass': { name: 'Стекло', color: 'rgba(0, 255, 255, 0.5)', friction: 0.3, bounciness: 0.1, mass: 0.5, type: 'normal', info: 'Очень легкий и скользкий.' },
+    'ice': { name: 'Лед', color: '#99ffff', friction: 0.05, bounciness: 0.8, mass: 0.8, type: 'normal', info: 'Максимально скользкий.' },
+    'clay': { name: 'Глина', color: '#994400', friction: 1.2, bounciness: 0.1, mass: 4, type: 'normal', info: 'Очень тяжелый и липкий.' },
+    'light_foam': { name: 'Пена', color: '#eeeeee', friction: 0.2, bounciness: 0.95, mass: 0.2, type: 'normal', info: 'Сверхлегкий, прыгучий.' },
+    'concrete': { name: 'Бетон', color: '#444444', friction: 1.0, bounciness: 0.1, mass: 5, type: 'normal', info: 'Сверхтяжелый, низкая упругость.' },
+    // НОВЫЕ БЛОКИ
+    'magnet': { name: 'Магнит', color: '#ff0000', friction: 0, bounciness: 0, mass: 0, type: 'magnet', info: 'Притягивает динамические блоки (9).' },
+    'anti_grav': { name: 'Антигравитация', color: '#00ff00', friction: 0, bounciness: 0, mass: 0, type: 'anti_grav', info: 'Отталкивает динамические блоки (0).' }
+};
+const STATIC_CONFIG = { name: 'Платформа', color: '#00cccc', friction: 1.0, bounciness: 0, mass: Infinity, type: 'normal' };
+
+
+// ===== СОСТОЯНИЕ ИГРЫ =====
+let isSimulationRunning = false;
+let isMenuOpen = false; 
+let isEditMode = false; 
+let activeEditorObject = null; 
+let objects = [];
+let mouse = { x: 0, y: 0, initialVy: 0 }; 
+let currentBlockType = 'wood'; 
+let isLMBDown = false;
+let isRMBDown = false;
+let lastPlacedGrid = null;
+
+
+// ===== КЛАСС БЛОКА =====
+class Block {
+    constructor(x, y, isStatic, config) {
+        this.x = x;
+        this.y = y;
+        this.w = BLOCK_SIZE;
+        this.h = BLOCK_SIZE;
+        // Магниты/Антигравы всегда статичны
+        this.isStatic = isStatic || (config.type === 'magnet' || config.type === 'anti_grav');
+        
+        this.collision = true; 
+        this.isFrozen = false; 
+        
+        Object.assign(this, config); 
+        this.invMass = this.isStatic ? 0 : 1 / this.mass;
+        
+        this.initialVy = mouse.initialVy; 
+        this.vx = 0;
+        this.vy = 0;
+
+        if (!this.isStatic && this.type === 'normal') {
+            this.vy = this.initialVy / 100;
+        }
+    }
+
+    update(objects) {
+        if (this.isStatic || this.isFrozen) return;
+
+        this.vy += GRAVITY * this.mass * this.invMass;
+        
+        this.applyNewForces(objects); // Применяем новые силы (Magnet/Anti-Grav)
+
+        this.x += this.vx;
+        this.y += this.vy;
+
+        // Коллизия с границами мира
+        if (this.y + this.h > canvas.height) {
+            this.y = canvas.height - this.h;
+            this.vy *= -this.bounciness; 
+            this.vx *= this.friction; 
+            if (Math.abs(this.vy) < 1) this.vy = 0; 
+        }
+        if (this.y < 0) {
+            this.y = 0;
+            this.vy *= -this.bounciness; 
+        }
+        if (this.x < 0) { this.x = 0; this.vx *= -0.5; }
+        if (this.x + this.w > canvas.width) { this.x = canvas.width - this.w; this.vx *= -0.5; }
+    }
+    
+    // --- ЛОГИКА НОВЫХ СИЛ (МАГНИТ/АНТИГРАВИТАЦИЯ) ---
+    applyNewForces(allObjects) {
+        if (this.type === 'magnet' || this.type === 'anti_grav') {
+            const thisCenter = { x: this.x + this.w / 2, y: this.y + this.h / 2 };
+            const isMagnet = this.type === 'magnet';
+            
+            // Магнит: 0.3 (притягивает), Антиграв: 0.5 (отталкивает сильнее)
+            const forceMagnitude = isMagnet ? FORCE_MAGNITUDE : FORCE_MAGNITUDE * 1.5; 
+
+            for (const other of allObjects) {
+                // Воздействует только на динамические (normal) блоки
+                if (other.isStatic || other.type !== 'normal') continue;
+
+                const otherCenter = { x: other.x + other.w / 2, y: other.y + other.h / 2 };
+                
+                const dx = otherCenter.x - thisCenter.x;
+                const dy = otherCenter.y - thisCenter.y;
+                const distanceSq = dx * dx + dy * dy;
+                const minDistanceSq = (BLOCK_SIZE * 0.5) ** 2; // Минимальный квадрат дистанции
+
+                // Диапазон действия: в пределах 4x размера блока (примерно)
+                if (distanceSq === 0 || distanceSq > (BLOCK_SIZE * 4) ** 2) continue; 
+                
+                const distance = Math.sqrt(distanceSq);
+
+                // Расчет силы (ослабевает с расстоянием, но не слишком резко)
+                let force = forceMagnitude * other.invMass / distance; 
+
+                // Ограничение силы
+                if (distance < BLOCK_SIZE * 0.5) {
+                    force = forceMagnitude * other.invMass / (BLOCK_SIZE * 0.5); 
+                }
+                
+                // Нормализация вектора направления
+                let forceX = dx / distance * force;
+                let forceY = dy / distance * force;
+                
+                // Антигравитация: отталкивание (обратный вектор)
+                if (!isMagnet) {
+                    forceX *= -1;
+                    forceY *= -1;
+                }
+
+                // Применение силы
+                other.vx += forceX;
+                other.vy += forceY;
+            }
+        }
+    }
+
+    resolveCollision(other) {
+        if (!this.collision || !other.collision) return;
+        if (this.isStatic && other.isStatic) return;
+        
+        if (this.x < other.x + other.w &&
+            this.x + this.w > other.x &&
+            this.y < other.y + other.h &&
+            this.y + this.h > other.y) 
+        {
+            const overlapX = Math.min(this.x + this.w - other.x, other.x + other.w - this.x);
+            const overlapY = Math.min(this.y + this.h - other.y, other.y + other.h - this.y);
+
+            if (overlapX < overlapY) {
+                const direction = this.x < other.x ? -1 : 1;
+                if (!this.isStatic && !this.isFrozen) {
+                    this.x += overlapX * direction;
+                    this.vx *= -0.5; 
+                }
+            } else {
+                const isTopCollision = this.y < other.y;
+                
+                if (isTopCollision) {
+                    if (!this.isStatic && !this.isFrozen) {
+                        this.y = other.y - this.h;
+                        this.vy *= -this.bounciness; 
+                        this.vx *= this.friction; 
+                        if (Math.abs(this.vy) < 1) this.vy = 0;
+                    }
+                } else {
+                    if (!this.isStatic && !this.isFrozen) {
+                        this.y = other.y + other.h;
+                        this.vy = 0; 
+                    }
+                }
+            }
+        }
+    }
+
+    draw() {
+        let fillColor = this.color;
+        
+        if (isEditMode && activeEditorObject === this) {
+            fillColor = '#ffcc00';
+        }
+
+        ctx.fillStyle = fillColor;
+        ctx.fillRect(this.x, this.y, this.w, this.h);
+        
+        ctx.strokeStyle = this.isStatic ? '#fff' : '#00ffff';
+        ctx.lineWidth = 2; 
+        ctx.strokeRect(this.x, this.y, this.w, this.h);
+        
+        if (isEditMode && activeEditorObject === this) {
+            ctx.strokeStyle = '#fff'; 
+            ctx.lineWidth = 3;
+            ctx.strokeRect(this.x - 1, this.y - 1, this.w + 2, this.h + 2);
+        }
+
+        // Визуализация новых блоков
+        if (isSimulationRunning && (this.type === 'magnet' || this.type === 'anti_grav')) {
+            ctx.fillStyle = '#000';
+            ctx.beginPath();
+            ctx.arc(this.x + this.w / 2, this.y + this.h / 2, this.w / 3, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = this.color;
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            
+            // Рисуем символ (+ для притяжения, - для отталкивания)
+            ctx.font = `${this.w / 1.5}px Consolas`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = this.color;
+            ctx.fillText(this.type === 'magnet' ? '+' : '-', this.x + this.w / 2, this.y + this.h / 2);
+            
+            ctx.stroke();
+        }
+    }
+}
+
+// ===== УПРАВЛЕНИЕ КУРСОРОМ (УПРОЩЕНО) =====
+function updateCursor() {
+    canvas.style.cursor = 'default';
+}
+
+// ===== ИНИЦИАЛИЗАЦИЯ / СБРОС =====
+function init() {
+    selectBlockType('1'); 
+    updateCursor();
+}
+
+function resetMap() {
+    objects = [];
+    init(); 
+    isSimulationRunning = false;
+    isMenuOpen = false;
+    isEditMode = false;
+    activeEditorObject = null;
+    mouse.initialVy = 0; 
+    uiStatus.textContent = 'РЕЖИМ КОНСТРУКТОРА (ПАУЗА)';
+    uiStatus.style.color = '#00ffff';
+    uiEditStatus.textContent = '';
+    updateCursor();
+}
+
+
+// ===== РИСОВАНИЕ СЕТКИ / МЕНЮ =====
+function drawGrid() {
+    ctx.fillStyle = '#1a2333';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.strokeStyle = '#004455'; 
+    ctx.lineWidth = 1;
+    
+    for (let x = 0; x < canvas.width; x += BLOCK_SIZE) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+    }
+    for (let y = 0; y < canvas.height; y += BLOCK_SIZE) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+    }
+    
+    const gridX = Math.floor(mouse.x / BLOCK_SIZE) * BLOCK_SIZE;
+    const gridY = Math.floor(mouse.y / BLOCK_SIZE) * BLOCK_SIZE;
+    ctx.fillStyle = `rgba(255, 165, 0, 0.3)`; 
+    ctx.fillRect(gridX, gridY, BLOCK_SIZE, BLOCK_SIZE);
+}
+
+function drawMenu() {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.95)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '30px Consolas'; /* Уменьшен размер шрифта */
+    ctx.fillText('МЕНЮ ВЫБОРА БЛОКА', 300, 70);
+
+    let y = 110;
+    const padding = 50;
+    const colWidth = 520; 
+    const rowHeight = 55; /* Уменьшена высота строки */
+    
+    const types = [
+        'wood', 'steel', 'rubber', 'glass', 'ice', 
+        'clay', 'light_foam', 'concrete', 'magnet', 'anti_grav'
+    ];
+    
+    const col1 = types.slice(0, 5); 
+    const col2 = types.slice(5, 10); 
+
+    [col1, col2].forEach((col, colIndex) => {
+        let currentY = y;
+        col.forEach((type, index) => {
+            const globalIndex = colIndex * 5 + index;
+            const config = BLOCK_CONFIGS[type];
+            
+            const displayNum = (globalIndex === 8) ? '9' : (globalIndex === 9) ? '0' : (globalIndex + 1).toString();
+            
+            const isSelected = type === currentBlockType;
+            const startX = padding + colIndex * colWidth;
+
+            ctx.fillStyle = '#fff';
+            ctx.font = isSelected ? '18px Consolas Bold' : '16px Consolas'; /* Уменьшен размер шрифта */
+            let numText = `${displayNum}: `;
+            ctx.fillText(numText, startX, currentY);
+
+            ctx.fillStyle = config.color; 
+            let nameText = `${config.name.toUpperCase()}`;
+            const numWidth = ctx.measureText(numText).width; 
+            ctx.fillText(nameText, startX + numWidth, currentY); 
+            
+            ctx.font = '12px Consolas'; /* Уменьшен размер шрифта */
+            ctx.fillStyle = '#9999ff'; 
+            ctx.fillText(`Масса: ${config.mass} | Упругость: ${config.bounciness} | Трение: ${config.friction}`, startX + 130, currentY - 5);
+            
+            ctx.font = '11px Consolas'; /* Уменьшен размер шрифта */
+            ctx.fillStyle = '#aaa';
+            ctx.fillText(config.info, startX + 130, currentY + 15);
+
+            currentY += rowHeight;
+        });
+    });
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '18px Consolas'; /* Уменьшен размер шрифта */
+    ctx.fillText('Нажмите Q для закрытия. Нажмите 1-9 или 0 для выбора.', 220, canvas.height - 30);
+}
+
+
+// ===== ГЛАВНЫЙ ЦИКЛ =====
+function loop() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    
+    if (isMenuOpen) {
+        drawMenu();
+        requestAnimationFrame(loop);
+        return; 
+    }
+
+    updateCursor();
+
+    if (!isSimulationRunning) {
+        drawGrid();
+        if (isLMBDown) {
+            placeBlockByMouse(false);
+        } else if (isRMBDown) {
+            placeBlockByMouse(true);
+        } 
+    } else {
+        ctx.fillStyle = '#1a2333';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    
+    // Обновление статуса режима редактирования
+    if (isEditMode) {
+        updateActiveEditorObject();
+        if (activeEditorObject) {
+            const collisionStatus = activeEditorObject.collision ? '<span class="highlight-on">ВКЛ</span>' : '<span class="highlight-off">ВЫКЛ</span>';
+            let freezeStatus = 'Н/Д';
+            let speedStatus = 'Н/Д';
+            
+            if (!activeEditorObject.isStatic) {
+                freezeStatus = activeEditorObject.isFrozen ? '<span class="highlight-on">ВКЛ</span>' : '<span class="highlight-off">ВЫКЛ</span>';
+                speedStatus = Math.round(activeEditorObject.vy * 100); 
+            }
+            
+            const blockName = activeEditorObject.isStatic ? STATIC_CONFIG.name : activeEditorObject.name;
+            
+            uiEditStatus.innerHTML = `| Блок: **${blockName}** | Коллизия (1): ${collisionStatus} | Заморозка (2): ${freezeStatus} | Скорость Y (3): **${speedStatus}**`;
+        } else {
+             uiEditStatus.textContent = `| Режим Редактирования (R): ВКЛ. Наведите курсор на блок.`;
+        }
+    } else {
+        let speedIndicator = (mouse.initialVy !== 0) ? ` | Начальная Скорость Y: ${mouse.initialVy}` : '';
+        uiEditStatus.textContent = speedIndicator;
+        activeEditorObject = null;
+    }
+
+
+    for (let i = 0; i < objects.length; i++) {
+        const objA = objects[i];
+        
+        if (isSimulationRunning) {
+            objA.update(objects); 
+        
+            for (let j = i + 1; j < objects.length; j++) { 
+                const objB = objects[j];
+                objA.resolveCollision(objB);
+                objB.resolveCollision(objA);
+            }
+        }
+
+        objA.draw();
+    }
+    
+    requestAnimationFrame(loop);
+}
+
+// ===== УПРАВЛЕНИЕ И ВВОД =====
+
+function getGridPosition() {
+    const rect = canvas.getBoundingClientRect();
+    const gridX = Math.floor(mouse.x / BLOCK_SIZE) * BLOCK_SIZE;
+    const gridY = Math.floor(mouse.y / BLOCK_SIZE) * BLOCK_SIZE;
+    return { x: gridX, y: gridY };
+}
+
+function placeBlockByMouse(isStatic) {
+    if (isSimulationRunning || isEditMode) return;
+
+    const { x, y } = getGridPosition();
+    const currentGrid = `${x},${y}`;
+
+    if (currentGrid === lastPlacedGrid) return;
+    
+    if (x < 0 || y < 0 || x >= canvas.width || y >= canvas.height) return;
+
+    const exists = objects.some(obj => obj.x === x && obj.y === y);
+    if (exists) return;
+
+    const config = isStatic ? STATIC_CONFIG : BLOCK_CONFIGS[currentBlockType];
+    const newConfig = { ...config, name: config.name, color: config.color, type: config.type || 'normal' };
+    
+    objects.push(new Block(x, y, isStatic, newConfig));
+    
+    lastPlacedGrid = currentGrid;
+}
+
+
+function deleteBlockAtMouse() {
+    const { x: clickX, y: clickY } = mouse;
+    
+    if (isMenuOpen || isSimulationRunning || isEditMode) return;
+
+    for (let i = objects.length - 1; i >= 0; i--) {
+        const obj = objects[i];
+        if (
+            clickX > obj.x && clickX < obj.x + obj.w &&
+            clickY > obj.y && clickY < obj.y + obj.h
+        ) {
+            objects.splice(i, 1);
+            return; 
+        }
+    }
+}
+
+
+function selectBlockType(key) {
+    const types = [
+        'wood', 'steel', 'rubber', 'glass', 'ice', 
+        'clay', 'light_foam', 'concrete', 'magnet', 'anti_grav'
+    ];
+    let index;
+
+    if (key === '0') {
+        index = 9; 
+    } else {
+        index = parseInt(key) - 1; 
+    }
+    
+    if (index >= 0 && index < types.length) {
+        currentBlockType = types[index];
+        uiBlockType.textContent = BLOCK_CONFIGS[currentBlockType].name;
+        uiBlockType.style.color = BLOCK_CONFIGS[currentBlockType].color;
+    }
+}
+
+function updateActiveEditorObject() {
+    const clickX = mouse.x;
+    const clickY = mouse.y;
+    let targetObject = null;
+    
+    for (let i = objects.length - 1; i >= 0; i--) {
+        const obj = objects[i];
+        if (
+            clickX > obj.x && clickX < obj.x + obj.w &&
+            clickY > obj.y && clickY < obj.y + obj.h
+        ) {
+            targetObject = obj;
+            break;
+        }
+    }
+    activeEditorObject = targetObject;
+}
+
+// --- Обработчики мыши ---
+canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = e.clientX - rect.left;
+    mouse.y = e.clientY - rect.top;
+});
+
+canvas.addEventListener('mousedown', e => {
+    if (isSimulationRunning || isMenuOpen || isEditMode) return;
+    if (e.button === 0) {
+        isLMBDown = true;
+        isRMBDown = false;
+    } else if (e.button === 2) {
+        isRMBDown = true;
+        isLMBDown = false;
+    }
+    lastPlacedGrid = null; 
+});
+
+document.addEventListener('mouseup', () => {
+    isLMBDown = false;
+    isRMBDown = false;
+    lastPlacedGrid = null; 
+});
+
+canvas.addEventListener('contextmenu', e => {
+    e.preventDefault(); 
+});
+
+
+// --- Обработчик клавиатуры (ИСПРАВЛЕНА ЛОГИКА) ---
+document.addEventListener('keydown', e => {
+    
+    if (e.code === 'Escape') {
+        e.preventDefault();
+        resetMap();
+        return;
+    }
+
+    // 1. ПРИОРИТЕТ МЕНЮ (исправляет баг с клавишей '3' / Резина)
+    if (isMenuOpen && e.code.startsWith('Digit') && ((e.key >= '1' && e.key <= '9') || e.key === '0')) {
+        selectBlockType(e.key);
+        isMenuOpen = false; 
+        return;
+    }
+    
+    if (e.code === 'KeyQ') {
+        e.preventDefault();
+        if (!isSimulationRunning && !isEditMode) { 
+            isMenuOpen = !isMenuOpen;
+        }
+        return;
+    }
+    
+    // 2. ЛОГИКА ОТВЕРТКИ
+    if (isEditMode && activeEditorObject) {
+         if (e.code === 'Digit1') {
+            e.preventDefault();
+            activeEditorObject.collision = !activeEditorObject.collision;
+            return; 
+        } else if (e.code === 'Digit2' && !activeEditorObject.isStatic) {
+            e.preventDefault();
+            activeEditorObject.isFrozen = !activeEditorObject.isFrozen;
+            return; 
+        } else if (e.code === 'Digit3' && !activeEditorObject.isStatic) {
+            e.preventDefault();
+            
+            const currentSpeed = Math.round(activeEditorObject.vy * 100);
+            const promptText = `Введите вертикальную скорость (V_y) для блока:\nТекущее значение: ${currentSpeed}\nДиапазон: от -1000 (вверх) до 1000 (вниз).`;
+            let newValue = prompt(promptText);
+
+            if (newValue !== null) {
+                newValue = parseInt(newValue.trim());
+
+                if (!isNaN(newValue)) {
+                    newValue = Math.max(-1000, Math.min(1000, newValue));
+                    activeEditorObject.vy = newValue / 100;
+                } else {
+                    alert('Некорректный ввод. Используйте только числа.');
+                }
+            }
+            return; 
+        }
+    }
+
+    // 3. УПРАВЛЕНИЕ НАЧАЛЬНОЙ СКОРОСТЬЮ (ТОЛЬКО ЕСЛИ МЕНЮ ЗАКРЫТО И НЕ РЕЖИМ R)
+    if (!isMenuOpen && !isEditMode && e.code === 'Digit3') {
+        e.preventDefault();
+        const currentInitialSpeed = mouse.initialVy;
+        const promptText = `Установите начальную вертикальную скорость (V_y) для СЛЕДУЮЩИХ размещаемых блоков:\nТекущее значение: ${currentInitialSpeed}\nДиапазон: от -1000 (вверх) до 1000 (вниз).`;
+        let newValue = prompt(promptText);
+
+        if (newValue !== null) {
+            newValue = parseInt(newValue.trim());
+            if (!isNaN(newValue)) {
+                mouse.initialVy = Math.max(-1000, Math.min(1000, newValue));
+            } else {
+                alert('Некорректный ввод. Используйте только числа.');
+            }
+        }
+        return;
+    }
+
+
+    if (e.code === 'Space') {
+        e.preventDefault();
+        if (isMenuOpen || isEditMode) return;
+        isSimulationRunning = !isSimulationRunning;
+        
+        if (isSimulationRunning) {
+            uiStatus.textContent = 'РЕЖИМ СИМУЛЯЦИИ (ЗАПУЩЕН)';
+            uiStatus.style.color = '#ff6600';
+        } else {
+            uiStatus.textContent = 'РЕЖИМ КОНСТРУКТОРА (ПАУЗА)';
+            uiStatus.style.color = '#00ffff';
+        }
+        return;
+    } 
+    
+    if (e.code === 'Backspace' || e.code === 'Delete') {
+        if (!isSimulationRunning && !isMenuOpen) {
+            e.preventDefault();
+            deleteBlockAtMouse(); 
+        }
+        return;
+    }
+
+    if (e.code === 'KeyR') {
+        e.preventDefault();
+        if (isSimulationRunning) return;
+        
+        isEditMode = !isEditMode;
+        if (isEditMode) isMenuOpen = false; 
+        return;
+    }
+});
+
+
+// Инициализация и запуск
+init();
+loop();
+
+};
+</script>
+</body>
+</html>
